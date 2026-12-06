@@ -168,6 +168,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `KV_DTYPE` | `fp8` | KV cache precision (`fp8` or `bf16`) |
 | `PARALLEL` | `16` | Max concurrent request streams |
 | `KV_PAGES` / `KV_PAGES_ALL` | `256` / `0` | Page size (tokens) and contiguous lane-0 + paged lanes 1–15 pool (~3.89M total KV tokens / 55.43 GiB on 128 GB DGX Spark) |
+| `PROMPT_CACHE_GIB` | `16` | Prompt cache budget in GiB for multi-turn sessions (empty = leave to TensorFold auto-sizing; default 16×512K layout otherwise leaves no room for the cache) |
 | `MEMORY_RESERVE_GIB` | `2` | Host/GPU memory headroom reserve (GiB) |
 | `DENSE_FP8` / `HEAD_FP8` | `1` / `1` | Load-time `1×64` `FP8G` quantization for dense projections and `lm_head` |
 | `HC_FP8` / `POOLED_FP8` / `MOE_DECODE_FP8` | `1` / `1` / `1` | `FP8G` Hyper-Connections, pooled projections, and decode MoE |

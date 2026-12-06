@@ -34,6 +34,7 @@ SERVE_ARGS=(
   --top-k "$TOP_K"
   --backend cuda
 )
+if [[ -n "${PROMPT_CACHE_GIB:-}" ]]; then SERVE_ARGS+=(--prompt-cache-gib "$PROMPT_CACHE_GIB"); fi
 if [[ "$THINKING" == 1 ]]; then SERVE_ARGS+=(--thinking); else SERVE_ARGS+=(--no-thinking); fi
 [[ "$DRAFTS" == 1 ]] || SERVE_ARGS+=(--no-drafts)
 if [[ "${VISION:-1}" == 1 ]]; then SERVE_ARGS+=(--vision --vision-max-images "$VISION_MAX_IMAGES"); fi
