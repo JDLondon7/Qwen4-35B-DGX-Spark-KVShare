@@ -84,7 +84,7 @@ pub fn windowsReduce(e: *Engine, comptime Tri: type, tri: Tri, wins: []const Win
     const media = for (wins) |w| {
         if (w.seq.media != null) break true;
     } else false;
-    if (window_graph.enabled() and reads == .none and p.m.pocket == null and !media and (e.collective == null or tpWindowGraphOn())) {
+    if (window_graph.enabled() and p.m.pocket == null and !media and (e.collective == null or tpWindowGraphOn())) {
         // Staged, then the pass as a graph keyed by every lane's buffers (lockstep across TP ranks).
         const attn = @import("cuda_batch_lanes.zig").useAttn(&p, ids.len);
         const key = window_graph.SharedKey.initReduce(lanes, s, scores, @intFromPtr(p.m.layers.ptr), out, attn, head_reduce);
