@@ -31,6 +31,15 @@ RUN set -eux; \
 WORKDIR /tensorfold
 COPY . /tensorfold
 RUN /opt/zig/zig build -Dnvcc=/usr/local/cuda/bin/nvcc -Doptimize=fast --prefix /opt/tensorfold native
+# Build libtfgrammar.so (structured output / required tool calls) from the pinned xgrammar release.
+RUN set -eux; \
+    git clone -q --depth 1 --branch v0.2.8 --recurse-submodules --shallow-submodules \
+      https://github.com/mlc-ai/xgrammar /opt/xgrammar; \
+    test "$(git -C /opt/xgrammar rev-parse HEAD)" = "97787376faee5ed8466cfad57c99855e4ce2f6aa"; \
+    /opt/zig/zig build grammar -Dxgrammar=/opt/xgrammar -Doptimize=ReleaseFast \
+      --prefix /opt/tensorfold -j"$(nproc)"; \
+    test -s /opt/tensorfold/native/lib/libtfgrammar.so; \
+    rm -rf /opt/xgrammar
 
 FROM nvidia/cuda:13.0.2-base-ubuntu24.04
 RUN apt-get update && apt-get install -y --no-install-recommends \
