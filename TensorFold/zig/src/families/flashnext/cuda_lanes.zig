@@ -15,6 +15,7 @@ const slide_mod = @import("cuda_slide.zig");
 const train = @import("cuda_train.zig");
 const bytes = @import("cuda_lanes_bytes.zig");
 const kvl = @import("cuda_kv_lanes.zig");
+const loaded = @import("cuda_lanes_loaded.zig");
 const be = lanes.backend;
 const ring = 1024;
 const round_streams = 32; // Streams a round takes at most (a round with more live streams takes them in turns).
@@ -72,31 +73,8 @@ pub fn Namespace(comptime Tri: type) type {
             const own: *Cuda = @ptrCast(@alignCast(p));
             return .{ .e = own.engine, .tri = own.tri(), .dir = dir, .lay = own.lay };
         }
-        /// One stream's prompt-and-reply driver, as native/cuda.zig types it; this family has none.
-        pub const LoneRun = *const fn (ctx: *anyopaque, s: *lanes.Stream, hooks: *anyopaque, committed: *const fn (*anyopaque) void, yield: *const fn (*anyopaque) bool, resumed: bool) anyerror!bool;
-        pub const Loaded = struct {
-            vision: ?*@import("cuda_images.zig").Vision = null,
-            backend: be.Backend,
-            facts: lanes.Model,
-            rows: u32,
-            prompt_rows: u32,
-            /// Device bytes each admitted stream allocates: its caches (and with the head, its cache and window).
-            stream_bytes: usize,
-            /// Every stream allocates its own sequence; none rides on the engine's.
-            free_streams: u32 = 0,
-            ctx: *anyopaque,
-            deinit: *const fn (*anyopaque) void,
-            lone: ?LoneRun = null,
-            learns: ?*anyopaque = null,
-            learn_bytes: usize = 0,
-            /// What the prompt cache's copies are taken from: the backend itself (snap_* look up the owner stream).
-            target: *anyopaque,
-            /// Whether our own glue runs (no captured set given, or one without this family's entry points).
-            own_glue: bool = true,
-            follow: ?*const fn (*anyopaque) anyerror!void = null,
-            /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
-            layout: ?@import("core").kv_pool.Layout = null,
-        };
+        pub const LoneRun = loaded.LoneRun;
+        pub const Loaded = loaded.Loaded;
         /// Device bytes of the checkpoint: the n-gram tables stay mapped, the MTP head counts; 0 if unread.
         pub fn deviceWeightBytes(gpa: std.mem.Allocator, io: std.Io, dir: []const u8) u64 {
             return bytes.deviceWeightBytes(gpa, io, dir);
@@ -606,19 +584,7 @@ pub fn Namespace(comptime Tri: type) type {
             _ = @import("cuda_lanes_admission_test.zig").Cases(Cuda, Cuda.open, dropLane);
             _ = @import("cuda_score.zig").CapabilityCases(Cuda);
             _ = @import("cuda_lanes_vision_test.zig").Cases(@This());
-        }
-
-        test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refused at load before the loader takes a stream, a module or a buffer" {
-            const env = @import("sys").env;
-            // every driver entry point undefined: the refusal must come before the first call
-            var driver: cuda.Driver = undefined;
-            const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
-            // a chunk the table refuses is named at startup, so it never reaches the reader's own BadChunk
-            for ([_]struct { [*:0]const u8, [*:0]const u8, anyerror }{ .{ "TF_FLASHNEXT_CHUNK", "0", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "16385", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK", "4k", error.InvalidEnvironment }, .{ "TF_FLASHNEXT_CHUNK_SOLO", "1024", error.BadChunk }, .{ "TF_FLASHNEXT_LOAD_THREADS", "0", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "33", error.BadLoadThreads }, .{ "TF_FLASHNEXT_LOAD_THREADS", "8x", error.BadLoadThreads } }) |bad| {
-                _ = env.setenv(bad[0], bad[1], 1);
-                defer _ = env.unsetenv(bad[0]);
-                try std.testing.expectError(bad[2], open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
-            }
+            _ = @import("cuda_lanes_load.zig");
         }
     };
 }
