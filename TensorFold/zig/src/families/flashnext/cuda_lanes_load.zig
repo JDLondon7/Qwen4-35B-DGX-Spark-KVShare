@@ -21,6 +21,10 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.segments != 1) return error.UnsupportedOption;
     if (o.tp != 1 and o.tp != 2 and o.tp != 4) return error.FlashNextRanksOverTwo;
     if (o.rank >= o.tp) return error.BadRank;
+    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
+    // TF_KV_SHARE, decided once: refused by name on ranks, without pages or with in-pass keeps; off without a cache
+    const decision = try @import("cuda_lanes_share.zig").decide(try @import("core").kv_prompts.sharing(), page_tokens, o.tp, o.prompt_cache_gib, @import("cuda_lanes_snap.zig").keepInPassSet());
+    const share = decision == .on;
     // refused before the stream, the glue or a captured set loads: the largest pass, wider at --parallel 1 on one rank
     const chunk = try @import("cuda_chunk.zig").soloRows(try prompt.chunkRows(), o.one_stream and o.tp == 1);
     _ = try @import("cuda_modelopt_threads.zig").configured(); // TF_FLASHNEXT_LOAD_THREADS, refused before any load
@@ -34,7 +38,6 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (o.tp != 1 and captured != null) return error.FlashNextRanksOnCapturedGlue;
     if (o.slide and (mode != .affine or o.tp != 1)) return error.UnsupportedLearningFormat;
     if (o.slide and captured != null) return error.TrainingOnCapturedGlue;
-    const page_tokens = try @import("cuda_kv_lanes.zig").paging();
     if (page_tokens > 0 and (o.slide or captured != null)) return error.FlashNextPagesUnsupported;
     // Pending DeltaNet rows work on TP1, TP2, and TP4 via per-head (_h8/_h4) log kernels.
     const Draft = @import("cuda_mtp_draft.zig").Draft;
@@ -144,7 +147,9 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
         const draft_n: usize = if (own.head) |h| h.ids.len else if (o.drafts and o.tp > 1) 79591 else 0;
         own.kv.head = if (draft_n > 0) .{ .draft_n = draft_n, .rows = own.engine.chunk } else null;
         const head_bytes = if (own.head) |h| mtp.Draft.bytes(window, h.ids.len, own.engine.chunk, own.engine.heads) else if (o.drafts and o.tp > 1) mtp.Draft.bytes(window, 1, own.engine.chunk, own.engine.heads) else 0;
-        own.kv.layout = kvl.layoutOf(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes, own.engine.heads);
+        const l = kvl.layoutOf(o.context, page_tokens, own.kv.head, stream_bytes - own_seq_bytes - head_bytes, own.engine.heads);
+        own.kv.layout = if (share) kvl.ownStates(l) else l; // TF_KV_SHARE: each lane's states its own, none in the pool
+        own.kv.share = share;
     }
     if (own.ranks) |r| try load_cache.finishAfter(.{ r, std.math.maxInt(u64) }, ranks.Session.room) else load_cache.finish();
     // the weights are in: the n-gram table into the page cache behind them, so the first prompt finds its rows in RAM
@@ -153,12 +158,14 @@ pub fn open(comptime F: type, gpa: std.mem.Allocator, io: std.Io, ctx: *const cu
     if (own.head != null) facts.draft_kv = .{ .bytes = 2 * @import("cuda_seq_bytes.zig").kvBytes(window, .full), .dtype = if (o.kv8) .fp8 else .bf16, .scope = .stream_limit };
     return .{
         .layout = own.kv.layout,
+        .engine_paged = share,
+        .kv_share = decision,
         .vision = own.vision,
         .backend = own.backend(),
         .facts = facts,
         .rows = if (own.head != null) @intCast(mtp.window()) else 2,
         .prompt_rows = @intCast(own.engine.chunk),
-        .stream_bytes = stream_bytes,
+        .stream_bytes = if (share) own.kv.layout.?.fixed_bytes else stream_bytes, // shared: the engine's own lane's
         .ctx = own,
         .deinit = F.release,
         .learns = if (o.slide) own else null,
@@ -193,5 +200,41 @@ test "a bad TF_FLASHNEXT_CHUNK, _CHUNK_SOLO or TF_FLASHNEXT_LOAD_THREADS is refu
         _ = env.setenv(bad[0], bad[1], 1);
         defer _ = env.unsetenv(bad[0]);
         try std.testing.expectError(bad[2], @import("cuda_launch.zig").native.open(std.testing.allocator, std.testing.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = true }));
+    }
+}
+
+test "Flash Next share: TF_KV_SHARE on ranks, without pages or with in-pass keeps is refused at load, before any read" {
+    if (comptime @import("builtin").os.tag == .windows) return error.SkipZigTest;
+    const t = std.testing;
+    const env = @import("sys").env;
+    const names = [_][*:0]const u8{ "TF_KV_SHARE", "TF_FLASHNEXT_KV_PAGES", "TF_FLASHNEXT_KEEP_INPASS" };
+    var before: [names.len]?[:0]u8 = .{ null, null, null };
+    defer {
+        for (names, before) |n, b| {
+            if (b) |v| {
+                _ = env.setenv(n, v, 1);
+                t.allocator.free(v);
+            } else _ = env.unsetenv(n);
+        }
+    }
+    for (names, &before) |n, *b| b.* = if (std.c.getenv(n)) |v| try t.allocator.dupeSentinel(u8, std.mem.span(v), 0) else null;
+    var driver: cuda.Driver = undefined; // every driver entry point undefined: the refusal comes before the first call
+    const ctx: cuda.Context = .{ .d = &driver, .device = 0, .handle = null };
+    const Case = struct { share: ?[*:0]const u8, pages: ?[*:0]const u8, tp: usize, cache: ?f64 = null, in_pass: ?[*:0]const u8 = null, refused: ?anyerror };
+    for ([_]Case{
+        .{ .share = "4", .pages = null, .tp = 1, .refused = error.FlashNextShareNeedsPages },
+        .{ .share = "4", .pages = null, .tp = 1, .cache = 0, .refused = error.FlashNextShareNeedsPages },
+        .{ .share = "4", .pages = "256", .tp = 2, .refused = error.FlashNextShareOnRanks },
+        .{ .share = "4", .pages = null, .tp = 2, .refused = error.FlashNextShareOnRanks },
+        .{ .share = null, .pages = "256", .tp = 2, .refused = null },
+        .{ .share = "4", .pages = "256", .tp = 1, .refused = null },
+        .{ .share = "4", .pages = "256", .tp = 1, .in_pass = "1", .refused = error.FlashNextShareInPass },
+        .{ .share = "4", .pages = "256", .tp = 1, .in_pass = "0", .refused = null },
+        .{ .share = "4", .pages = "256", .tp = 1, .in_pass = "1", .cache = 0, .refused = null }, // off: nothing to keep
+        .{ .share = null, .pages = "256", .tp = 1, .in_pass = "1", .refused = null },
+    }) |c| {
+        for (names, [_]?[*:0]const u8{ c.share, c.pages, c.in_pass }) |n, v| _ = if (v) |x| env.setenv(n, x, 1) else env.unsetenv(n);
+        const got = @import("cuda_launch.zig").native.open(t.allocator, t.io, &ctx, "no-such-checkpoint", null, .{ .context = 4096, .drafts = false, .tp = c.tp, .prompt_cache_gib = c.cache });
+        if (c.refused) |e| try t.expectError(e, got) else try t.expect(if (got) |_| false else |e| e != error.FlashNextShareOnRanks and e != error.FlashNextShareNeedsPages and e != error.FlashNextShareInPass);
     }
 }

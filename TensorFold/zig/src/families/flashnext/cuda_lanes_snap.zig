@@ -6,12 +6,18 @@ const parts = @import("cuda_batch_state.zig");
 
 /// Marks inside a chunk kept without cutting the pass (TF_FLASHNEXT_KEEP_INPASS=0: cut there), read once at load.
 pub fn keepInPass() bool {
-    // the startup check refused every malformed value already, so a plain default stands here
-    return @import("sys").environment.read(bool, "TF_FLASHNEXT_KEEP_INPASS", true) catch true;
+    return keepInPassSet() orelse true;
+}
+
+/// TF_FLASHNEXT_KEEP_INPASS as set (null: unset); the startup check refused every malformed value already.
+pub fn keepInPassSet() ?bool {
+    return @import("sys").environment.read(?bool, "TF_FLASHNEXT_KEEP_INPASS", null) catch null;
 }
 
 pub fn Snaps(comptime Cuda: type) type {
     return struct {
+        const share = @import("cuda_lanes_share.zig").Share(Cuda);
+
         /// The n-gram history (the last two tokens) at position `to` of a pass from `from` that began at `old`.
         pub fn historyAt(old: [2]i64, ids: []const u32, from: usize, to: usize) [2]i64 {
             if (to - from >= 2) return .{ ids[to - 2], ids[to - 1] };
@@ -23,8 +29,10 @@ pub fn Snaps(comptime Cuda: type) type {
         pub fn cut(self: *Cuda, s: *lanes.Stream, l: anytype, ids: []const u32, at: usize, stop0: usize, marks: *[parts.max_marks]parts.Mark) struct { stop: usize, kept: usize } {
             var n: usize = 0;
             const forms = self.engine.batch_k.forms; // TF_FLASHNEXT_KEEP_INPASS and _GDN_FUSED as the load read them
-            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused;
-            for (s.reuse.marks) |m| if (m > at and m < stop0) {
+            // TF_KV_SHARE: its states keep in pool pages, never a pass's buffer, so the pass stops at each of its marks
+            const shared = self.kv.share;
+            const inpass = forms.in_pass and self.ranks == null and l.seq.media == null and forms.gdn_fused and !shared;
+            for (if (shared) l.shared.marks else s.reuse.marks) |m| if (m > at and m < stop0) {
                 if (inpass and n < parts.max_marks) {
                     if (snap.prepare(self.gpa, self.engine.driver, m, historyAt(l.seq.history, ids, at, m), l.draft != null, l.seq.heads)) |p| {
                         l.prepared[n] = p;
@@ -36,6 +44,12 @@ pub fn Snaps(comptime Cuda: type) type {
                 return .{ .stop = m, .kept = n };
             };
             return .{ .stop = stop0, .kept = n };
+        }
+
+        /// The pass stands at `stop`: TF_KV_SHARE's store keeps it at a mark; else the cache's hook at its marks.
+        pub fn reached(self: *Cuda, s: *lanes.Stream, l: anytype, stop: usize, last: bool) !void {
+            if (self.kv.share) return share.reached(self, s, l, stop, last);
+            if (!last and std.mem.indexOfScalar(u32, s.reuse.marks, @intCast(stop)) != null) if (s.reuse.hook) |k| k.at(k.ptr, s, @intCast(stop));
         }
 
         /// After the pass: each kept state finished (its attention rows), then offered to the cache (save takes it).
@@ -58,12 +72,14 @@ pub fn Snaps(comptime Cuda: type) type {
         }
 
         pub fn bytes(ptr: *anyopaque, at: u32) u64 {
+            if (of(ptr).kv.share) return share.bytes(of(ptr));
             return snap.bytes(at, of(ptr).head != null, of(ptr).engine.heads);
         }
 
         /// The owner stream's state, its prompt pass standing at `at` (a drafting stream's with the head's rows).
         pub fn save(ptr: *anyopaque, owner: ?*anyopaque, at: u32) anyerror!*anyopaque {
             const self = of(ptr);
+            if (self.kv.share) return try share.save(self, owner orelse return error.NoStream, at);
             const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
             const l = try self.lane(s);
             // a state its chunk kept on the way (TF_FLASHNEXT_KEEP_INPASS): the cache takes it as it is
@@ -79,7 +95,8 @@ pub fn Snaps(comptime Cuda: type) type {
         }
 
         /// The kept state the stream's reuse names, restored when it fits: the prompt pass starts there.
-        pub fn resumeKept(self: *Cuda, s: *lanes.Stream, l: anytype, len: usize) !void {
+        pub fn resumeKept(self: *Cuda, s: *lanes.Stream, l: anytype, len: usize, shared: *const @import("cuda_lanes_share.zig").Begun) !void {
+            if (self.kv.share) return share.resumeAt(self, s, l, shared); // TF_KV_SHARE: the store's state, not reuse's
             const saved = s.reuse.saved orelse return;
             const kept: *snap.Snap = @ptrCast(@alignCast(saved));
             if (kept.at != s.reuse.at or kept.at == 0 or kept.at >= len) {
@@ -95,6 +112,11 @@ pub fn Snaps(comptime Cuda: type) type {
 
         pub fn restore(ptr: *anyopaque, owner: ?*anyopaque, saved: *anyopaque) anyerror!void {
             const self = of(ptr);
+            if (self.kv.share) { // TF_KV_SHARE: put in once the lane holds the adopted pages (share.resumeAt)
+                const o: *@import("cuda_lanes_share.zig").Owner = @ptrCast(@alignCast(owner orelse return error.NoStream));
+                o.pending = @ptrCast(@alignCast(saved));
+                return;
+            }
             const s: *lanes.Stream = @ptrCast(@alignCast(owner orelse return error.NoStream));
             const l = try self.lane(s);
             if (self.ranks) |r| return r.restore(&l.seq, if (l.draft) |*d| d else null, @ptrCast(@alignCast(saved)));
@@ -104,6 +126,7 @@ pub fn Snaps(comptime Cuda: type) type {
         pub fn drop(ptr: *anyopaque, saved: *anyopaque) void {
             const self = of(ptr);
             if (self.ranks) |r| return r.dropSaved(@ptrCast(@alignCast(saved)));
+            if (self.kv.share) return share.drop(self, @ptrCast(@alignCast(saved)));
             snap.drop(self.gpa, self.stream, @ptrCast(@alignCast(saved)));
         }
     };

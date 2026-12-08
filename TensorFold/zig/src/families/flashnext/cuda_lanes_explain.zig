@@ -6,7 +6,7 @@ pub fn open(err: anyerror) ?[]const u8 {
         error.FlashNextRanksOverTwo => "Flash Next on CUDA runs on one GPU or at --tp 2 (two ranks): serve with --tp 1 or --tp 2",
         error.FlashNextRanksNeedModelopt => "--tp 2 splits Flash Next's ModelOpt and TFQ checkpoints only; serve this MLX checkpoint on one GPU, without --tp",
         error.FlashNextRanksOnCapturedGlue => "--tp 2 runs Flash Next's own glue, not a captured set: set TENSORFOLD_CUDA_KERNELS=native, or serve on one GPU",
-        error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.UnsupportedCheckpoint => explain(err),
+        error.BadFlashNextKvPages, error.BadFlashNextPageTest, error.FlashNextPagesUnsupported, error.FlashNextShareOnRanks, error.FlashNextShareNeedsPages, error.FlashNextShareInPass, error.UnsupportedCheckpoint => explain(err),
         error.UnsupportedLearningFormat, error.TrainingOnCapturedGlue => explain(err),
         error.VisionWithoutTower => @import("engine_api").visionWords("this Flash Next checkpoint", err),
         else => null,
@@ -20,6 +20,10 @@ pub fn explain(err: anyerror) ?[]const u8 {
         error.OutOfDeviceMemory => "the GPU had no memory left for this request's caches: retry once another request ends",
         error.BadFlashNextKvPages, error.BadFlashNextPageTest => "TF_FLASHNEXT_KV_PAGES and _PAGE_TEST take positions a page, a multiple of 4",
         error.FlashNextPagesUnsupported => "TF_FLASHNEXT_KV_PAGES needs one rank, our own glue and no --slide: unset it",
+        error.FlashNextShareOnRanks => "TF_KV_SHARE keeps Flash Next prompts as one GPU's pool pages: serve with --tp 1, or unset it",
+        error.FlashNextShareNeedsPages => "TF_KV_SHARE keeps Flash Next prompts as pool pages: set TF_FLASHNEXT_KV_PAGES too (such as 256), or unset it",
+        error.FlashNextShareInPass => "TF_KV_SHARE keeps Flash Next states at a pass's marks, not inside it: unset TF_FLASHNEXT_KEEP_INPASS or set it to 0",
+        error.KeptStateMismatch => "the prompt store's kept state did not match where its plan resumed this prompt: retry the request",
         error.UnsupportedCheckpoint => "the checkpoint differs from the supported Flash Next CUDA layout; the log names its config field",
         error.DecodeGraphWithDenseSplit => "TF_FLASHNEXT_DECODE_GRAPH is not qualified with the dense split: unset it or set TF_FLASHNEXT_SPLIT_DENSE=0",
         error.RankDisconnected, error.RankTimeout, error.RemoteRank, error.BadRankFrame => "a tensor-parallel rank failed; restart both ranks from the same checkpoint before retrying",
@@ -30,12 +34,13 @@ pub fn explain(err: anyerror) ?[]const u8 {
     };
 }
 
-test "--tp refusals at load are worded, and a request's words stay out of a load's" {
+test "Flash Next's load refusals are worded (ranks, pages, TF_KV_SHARE), and a request's words stay out of a load's" {
     const t = @import("std").testing;
-    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue }) |e|
+    for ([_]anyerror{ error.FlashNextRanksOverTwo, error.FlashNextRanksNeedModelopt, error.FlashNextRanksOnCapturedGlue, error.FlashNextShareOnRanks, error.FlashNextShareNeedsPages, error.FlashNextShareInPass }) |e|
         try t.expect(open(e) != null);
     try t.expectEqualStrings(explain(error.UnsupportedLearningFormat).?, open(error.UnsupportedLearningFormat).?);
     // generic errors other load paths raise at one GPU too, and a request's out-of-memory, keep cuda.zig's own words
-    for ([_]anyerror{ error.UnsupportedQuantization, error.BadRank, error.OutOfDeviceMemory, error.PromptTooLong }) |e|
+    for ([_]anyerror{ error.UnsupportedQuantization, error.BadRank, error.OutOfDeviceMemory, error.PromptTooLong, error.KeptStateMismatch }) |e|
         try t.expect(open(e) == null);
+    try t.expect(explain(error.KeptStateMismatch) != null);
 }

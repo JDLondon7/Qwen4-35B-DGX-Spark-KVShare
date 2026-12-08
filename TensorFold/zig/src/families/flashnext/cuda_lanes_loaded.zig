@@ -10,7 +10,7 @@ pub const Loaded = struct {
     facts: lanes.Model,
     rows: u32,
     prompt_rows: u32,
-    /// Device bytes each admitted stream allocates: its caches (and with the head, its cache and window).
+    /// Device bytes a stream allocates: its caches (with the head, its cache and window); TF_KV_SHARE: a lane's fixed.
     stream_bytes: usize,
     /// Every stream allocates its own sequence; none rides on the engine's.
     free_streams: u32 = 0,
@@ -26,4 +26,8 @@ pub const Loaded = struct {
     follow: ?*const fn (*anyopaque) anyerror!void = null,
     /// TF_FLASHNEXT_KV_PAGES: the streams beside the first take pages of one pool (null: their own caches).
     layout: ?@import("core").kv_pool.Layout = null,
+    /// TF_KV_SHARE: the engine's own stream a pool lane too, so the plan sets its window aside as pages, none idle.
+    engine_paged: bool = false,
+    /// TF_KV_SHARE as the load decided it: the host keeps prompts through the family's store only when on.
+    kv_share: @import("cuda_lanes_share.zig").Decision = .cannot,
 };
