@@ -9,5 +9,7 @@ This repository builds on and includes modified source code from:
   (https://github.com/drowzeys/keys-TF-Qwen4-35B-NVFP4-DFlash2-DGX-Spark), Apache License 2.0.
 - Optional Looped-Qwen4 recurrent-depth support implements the bridges of
   Looped-Qwen4-35B-A3B by Jason Titus (https://huggingface.co/sliderforthewin/Looped-Qwen4-35B-A3B, MIT).
+- The shared-page prompt cache (TF_KV_SHARE) for Flash Next in TensorFold/ was
+  added in this fork by JDLondon7, Apache License 2.0.
 
 No model weights or third-party drafter/adapter checkpoints are distributed in this repository.

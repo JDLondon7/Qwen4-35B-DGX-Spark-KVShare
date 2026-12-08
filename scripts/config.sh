@@ -46,6 +46,7 @@ KV_PAGES="${KV_PAGES:-256}"
 KV_PAGES_ALL="${KV_PAGES_ALL:-0}"
 VISION="${VISION:-1}"
 PROMPT_CACHE_GIB="${PROMPT_CACHE_GIB-16}"  # prompt cache budget (GiB); empty = leave to auto/default
+KV_SHARE="${KV_SHARE-64}"  # TF_KV_SHARE: prompt cache over the KV pool's pages, at most this many states; empty = private copies
 VISION_MAX_IMAGES="${VISION_MAX_IMAGES:-50}"
 MAX_TOKENS="${MAX_TOKENS:-8192}"
 TEMPERATURE="${TEMPERATURE:-0.6}"

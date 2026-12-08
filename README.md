@@ -17,6 +17,8 @@
   <img src=".github/banner.webp" alt="Qwen4-35B-A3B FP8 for DGX Spark" width="100%" />
 </p>
 
+> **About this fork.** This is [MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark](https://github.com/MiaAI-Lab/Qwen4-35B-FP8-DGX-Spark) at `9d5ad0d`, plus a **shared-page prompt cache** for TensorFold's Flash Next family (`TF_KV_SHARE`). It keeps up to 64 cached agent states in a fraction of the memory. It is a stopgap for the community until TensorFold ships this upstream; the same commits are being offered there as a pull request. Everything else is Mia's recipe, unchanged. See [Shared-page prompt cache](#shared-page-prompt-cache).
+
 High-performance local serving, custom Blackwell CUDA kernels, DFlash2 speculative drafting, opt-in Looped recurrent depth, reproducible benchmarks, and quality verification for **`Qwen/Qwen4-35B-A3B-FP8`** (plus opt-in BF16 and `Blackfrost-AI/Cyber-Frost-35B-FP8`) on **NVIDIA DGX Spark (GB10, `sm_121`)** using **TensorFold (`flashnext`)**.
 
 ---
@@ -169,6 +171,7 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `PARALLEL` | `16` | Max concurrent request streams |
 | `KV_PAGES` / `KV_PAGES_ALL` | `256` / `0` | Page size (tokens) and contiguous lane-0 + paged lanes 1–15 pool (~3.89M total KV tokens / 55.43 GiB on 128 GB DGX Spark) |
 | `PROMPT_CACHE_GIB` | `16` | Prompt cache budget in GiB for multi-turn sessions (empty = leave to TensorFold auto-sizing; default 16×512K layout otherwise leaves no room for the cache) |
+| `KV_SHARE` | `64` | Prompt cache keeps states as the KV pool's own pages (`TF_KV_SHARE`), at most this many; empty = the old private copies. See [Shared-page prompt cache](#shared-page-prompt-cache) |
 | `MEMORY_RESERVE_GIB` | `2` | Host/GPU memory headroom reserve (GiB) |
 | `DENSE_FP8` / `HEAD_FP8` | `1` / `1` | Load-time `1×64` `FP8G` quantization for dense projections and `lm_head` |
 | `HC_FP8` / `POOLED_FP8` / `MOE_DECODE_FP8` | `1` / `1` / `1` | `FP8G` Hyper-Connections, pooled projections, and decode MoE |
@@ -177,6 +180,40 @@ All defaults live in [`scripts/config.sh`](scripts/config.sh) and can be overrid
 | `VISION` / `VISION_MAX_IMAGES` | `1` / `50` | Enable multimodal vision support |
 | `LOOP_PASSES` / `LOOP_CD_OMEGA` | unset | Opt-in Looped recurrent depth (`2` or `3` passes; optional LoopCD-Hidden) |
 | `DFLASH` / `DFLASH_MODEL` / `DFLASH_TAP` | `1` / `RadixArk/Qwen4-35B-A3B-Dflash2` / `6` | DFlash2 speculative drafter (default on single-GPU; set `DFLASH=0` for built-in MTP) |
+
+---
+
+## Shared-page prompt cache
+
+Stock TensorFold saves each cached prompt state for Flash Next as a full private copy, about 850 MiB per state for this model. An agent that sends a 75K-token prompt every step fills a 32 GiB cache within a few steps and then starts evicting, and every evicted step pays a full cold prefill again.
+
+With `KV_SHARE` set (default `64` in this fork), the cache keeps prompts as the KV pool's own pages instead. States that share a prefix share its pages, so each new state costs only its small recurrent state (~63 MiB) plus the pages no other state already holds. `PROMPT_CACHE_GIB` becomes the extra pool pages reserved for kept prompts.
+
+The fork carries five commits under `TensorFold/`:
+
+| Commit | What it does |
+|---|---|
+| backport of upstream #6879 | Flash Next keeps prompt states at message starts, so the next turn resumes at the last message boundary |
+| core: one place gives the prompt store a request's key and images | shared cache-key helper, used by both stores |
+| flashnext: `Loaded` moves out of `cuda_lanes.zig` | refactor only |
+| flashnext: `TF_KV_SHARE` keeps prompts as the pool's pages | the feature, with load-time refusals for unsupported settings |
+| core: a host with a share store reports a prompt cache | the server sees the cache, so message starts and `cache_salt` work in share mode |
+
+**Measured on DGX Spark** (NVFP4 Qwen4-35B-A3B, DFlash2, 4 streams, 256K context):
+
+| Check | Stock cache | Shared pages |
+|---|---:|---:|
+| Cache memory after 5 real agent steps (~75K tokens each) | 25,555 MiB | 4,376 MiB |
+| Resume depth between consecutive steps | 65,762 | 65,792 |
+| Resumed reply == cold reply, token for token (drafts off) | — | 6/6 (incl. 9K, 14K, image prompts) |
+| Cold prefill / decode speed | baseline | unchanged |
+| Time to first token on a cache hit | baseline | +20–70 ms (resume rounds down to a 256-row page) |
+| Eviction under pressure, cancelled streams | — | 0 failures, 0 leaked pages |
+
+Notes:
+- Greedy output from TensorFold is not repeatable on its own for prompts longer than one prefill pass (4,352 rows), with DFlash2 drafting, or under concurrent batching, with or without a cache. Exactness above is therefore cold vs resumed on the same server with drafts off.
+- Tested with `PARALLEL=4`. The recipe's 16-stream default should behave the same but was not separately measured.
+- To go back to private copies: `KV_SHARE= ./start.sh restart`.
 
 ---
 
