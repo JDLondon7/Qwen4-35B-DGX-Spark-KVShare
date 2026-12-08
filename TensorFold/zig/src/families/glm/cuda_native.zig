@@ -458,6 +458,8 @@ pub fn share_attach(ptr: *anyopaque, prompts: ?kp.Prompts) void {
 
 /// TF_KV_SHARE: rows past the store's pages are each rank's snapshots, paid by the cache's room: it makes no pages.
 pub const share_kept_ppm: u32 = 0;
+/// Its share query keys by the request's content key and salt (cuda_share.zig).
+pub const share_salted = true;
 
 pub fn snap_drop(ptr: *anyopaque, saved: *anyopaque) void {
     const e: *engine.Engine = @ptrCast(@alignCast(ptr));
